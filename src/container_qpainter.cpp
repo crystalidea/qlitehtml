@@ -15,17 +15,30 @@
 #include <QFontMetrics>
 #include <QGuiApplication>
 #include <QLoggingCategory>
+#include <QConicalGradient>
+#include <QLinearGradient>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPalette>
+#include <QRadialGradient>
 #include <QRegularExpression>
 #include <QScreen>
 #include <QTextLayout>
 #include <QUrl>
 
 #include <algorithm>
-#include <queue>
+#include <cmath>
 
-QT_BEGIN_NAMESPACE
+// @media support toggle.
+//
+// 1 = report the real viewport size and re-evaluate @media on resize, so responsive
+//     pages (Bootstrap `@media (min-width: …)` grids etc.) work. REQUIRES the local
+//     litehtml fix for the percentage max-width flex collapse
+//     (litehtml#459, see 3rdparty/litehtml/src/render_item.cpp).
+// 0 = old/safe behaviour for an UNPATCHED litehtml: media features report a 0 viewport
+//     so the buggy desktop grid stays off and pages render as a readable full-width
+//     mobile-first stack.
+#define QLITEHTML_LITEHTML_459_FIXED 1
 
 const int kDragDistance = 5;
 
@@ -50,7 +63,59 @@ static QPainter *toQPainter(litehtml::uint_ptr hdc)
 
 static QRect toQRect(litehtml::position position)
 {
-    return {position.x, position.y, position.width, position.height};
+    // Round the edges (not width/height) so that adjacent boxes sharing an edge
+    // round to the same integer coordinate and do not leave 1px seams/overlaps.
+    const int left = qRound(position.x);
+    const int top = qRound(position.y);
+    const int right = qRound(position.x + position.width);
+    const int bottom = qRound(position.y + position.height);
+    return QRect(left, top, right - left, bottom - top);
+}
+
+static QPainterPath roundedRectPath(const litehtml::position &pos,
+                                    const litehtml::border_radiuses &r)
+{
+    const qreal x = pos.left();
+    const qreal y = pos.top();
+    const qreal right = pos.right();
+    const qreal bottom = pos.bottom();
+
+    QPainterPath path;
+    // top-left
+    if (r.top_left_x > 0 && r.top_left_y > 0) {
+        path.moveTo(x, y + r.top_left_y);
+        path.arcTo(x, y, 2 * r.top_left_x, 2 * r.top_left_y, 180, -90);
+    } else {
+        path.moveTo(x, y);
+    }
+    // top-right
+    if (r.top_right_x > 0 && r.top_right_y > 0) {
+        path.lineTo(right - r.top_right_x, y);
+        path.arcTo(right - 2 * r.top_right_x, y, 2 * r.top_right_x, 2 * r.top_right_y, 90, -90);
+    } else {
+        path.lineTo(right, y);
+    }
+    // bottom-right
+    if (r.bottom_right_x > 0 && r.bottom_right_y > 0) {
+        path.lineTo(right, bottom - r.bottom_right_y);
+        path.arcTo(right - 2 * r.bottom_right_x,
+                   bottom - 2 * r.bottom_right_y,
+                   2 * r.bottom_right_x,
+                   2 * r.bottom_right_y,
+                   0,
+                   -90);
+    } else {
+        path.lineTo(right, bottom);
+    }
+    // bottom-left
+    if (r.bottom_left_x > 0 && r.bottom_left_y > 0) {
+        path.lineTo(x + r.bottom_left_x, bottom);
+        path.arcTo(x, bottom - 2 * r.bottom_left_y, 2 * r.bottom_left_x, 2 * r.bottom_left_y, 270, -90);
+    } else {
+        path.lineTo(x, bottom);
+    }
+    path.closeSubpath();
+    return path;
 }
 
 static bool isVisible(const litehtml::element::ptr &element)
@@ -203,8 +268,8 @@ static bool deepest_child_at_point(const litehtml::element::ptr &element,
     // Do not continue down elements that do not cover the position. Exceptions:
     // - elements with 0 size (includes anchors and other weird elements)
     // - html and body, which for some reason have size == viewport size
-    if (!placement.size().isEmpty() && element->tag() != litehtml::string_id::_html_
-        && element->tag() != litehtml::string_id::_body_ && !placement.contains(pos)) {
+    if (!placement.size().isEmpty() && element->tag() != litehtml::_html_
+        && element->tag() != litehtml::_body_ && !placement.contains(pos)) {
         return false /*continue iterating*/;
     }
     // qDebug() << qPrintable(QString(level * 2, ' ')) << element->dump_get_name() << placement << pos;
@@ -217,27 +282,6 @@ static bool deepest_child_at_point(const litehtml::element::ptr &element,
     if (placement.contains(pos))
         return action(element);
     return false /*continue iterating*/;
-}
-
-static litehtml::element::ptr element_with_id_or_name(const litehtml::element::ptr &root,
-                                                      const std::string &id)
-{
-    std::queue<litehtml::element::ptr> pending;
-    pending.push(root);
-    while (!pending.empty()) {
-        const litehtml::element::ptr element = pending.front();
-        pending.pop();
-        if (_s(element->id()) == id)
-            return element;
-        const char *nameAttr = element->get_attr("name");
-        if (nameAttr && nameAttr == id)
-            return element;
-        const litehtml::elements_list &children = element->children();
-        for (const auto &child : children) {
-            pending.push(child);
-        }
-    }
-    return {};
 }
 
 static Selection::Element selection_element_at_point(const litehtml::element::ptr &element,
@@ -479,14 +523,17 @@ DocumentContainer::DocumentContainer()
 
 DocumentContainer::~DocumentContainer() = default;
 
-litehtml::uint_ptr DocumentContainerPrivate::create_font(const char *faceName,
-                                                         int size,
-                                                         int weight,
-                                                         litehtml::font_style italic,
-                                                         unsigned int decoration,
+litehtml::uint_ptr DocumentContainerPrivate::create_font(const litehtml::font_description &descr,
+                                                         const litehtml::document *doc,
                                                          litehtml::font_metrics *fm)
 {
-    const QStringList splitNames = QString::fromUtf8(faceName).split(',', Qt::SkipEmptyParts);
+    Q_UNUSED(doc)
+    const int size = qRound(descr.size);
+    const int weight = descr.weight;
+    const litehtml::font_style italic = descr.style;
+    const int decoration = descr.decoration_line;
+    const QStringList splitNames = QString::fromUtf8(descr.family.c_str())
+                                       .split(',', Qt::SkipEmptyParts);
     QStringList familyNames;
     std::transform(splitNames.cbegin(),
                    splitNames.cend(),
@@ -513,19 +560,25 @@ litehtml::uint_ptr DocumentContainerPrivate::create_font(const char *faceName,
     font->setWeight(cssWeightToQtWeight(weight));
     font->setStyle(toQFontStyle(italic));
     font->setStyleStrategy(m_antialias ? QFont::PreferAntialias : QFont::NoAntialias);
-    if (decoration == litehtml::font_decoration_underline)
+    if (decoration & litehtml::text_decoration_line_underline)
         font->setUnderline(true);
-    if (decoration == litehtml::font_decoration_overline)
+    if (decoration & litehtml::text_decoration_line_overline)
         font->setOverline(true);
-    if (decoration == litehtml::font_decoration_linethrough)
+    if (decoration & litehtml::text_decoration_line_line_through)
         font->setStrikeOut(true);
     if (fm) {
         const QFontMetrics metrics(*font);
+        fm->font_size = size;
         fm->height = metrics.height();
         fm->ascent = metrics.ascent();
         fm->descent = metrics.descent();
         fm->x_height = metrics.xHeight();
+        fm->ch_width = metrics.horizontalAdvance(QLatin1Char('0'));
         fm->draw_spaces = true;
+        // Baseline shifts for sub-/superscripts. litehtml relies on these
+        // (see line_box.cpp); all reference containers use size/5 and size/3.
+        fm->sub_shift = size / 5;
+        fm->super_shift = size / 3;
     }
     return reinterpret_cast<litehtml::uint_ptr>(font);
 }
@@ -536,7 +589,7 @@ void DocumentContainerPrivate::delete_font(litehtml::uint_ptr hFont)
     delete font;
 }
 
-int DocumentContainerPrivate::text_width(const char *text, litehtml::uint_ptr hFont)
+litehtml::pixel_t DocumentContainerPrivate::text_width(const char *text, litehtml::uint_ptr hFont)
 {
     const QFontMetrics fm(toQFont(hFont));
     return fm.horizontalAdvance(QString::fromUtf8(text));
@@ -554,15 +607,23 @@ void DocumentContainerPrivate::draw_text(litehtml::uint_ptr hdc,
     painter->drawText(toQRect(pos), 0, QString::fromUtf8(text));
 }
 
-int DocumentContainerPrivate::pt_to_px(int pt) const
+litehtml::pixel_t DocumentContainerPrivate::pt_to_px(float pt) const
 {
+    if (!m_paintDevice)
+        return pt; // sensible fallback if called before a paint device is set
     // magic factor of 11/12 to account for differences to webengine/webkit
     return m_paintDevice->physicalDpiY() * pt * 11 / m_paintDevice->logicalDpiY() / 12;
 }
 
-int DocumentContainerPrivate::get_default_font_size() const
+litehtml::pixel_t DocumentContainerPrivate::get_default_font_size() const
 {
-    return m_defaultFont.pointSize();
+    // litehtml interprets the returned value as pixels. QFont::pointSize() returns -1
+    // when the font was created with a pixel size, so handle both cases.
+    if (m_defaultFont.pixelSize() > 0)
+        return m_defaultFont.pixelSize();
+    if (m_defaultFont.pointSize() > 0)
+        return m_defaultFont.pointSize();
+    return 16;
 }
 
 const char *DocumentContainerPrivate::get_default_font_name() const
@@ -597,7 +658,7 @@ void DocumentContainerPrivate::draw_list_marker(litehtml::uint_ptr hdc,
         }
     } else {
         const QPixmap pixmap = getPixmap(QString::fromStdString(marker.image),
-                                         QString::fromUtf8(marker.baseurl));
+                                         QString::fromStdString(marker.baseurl));
         painter->drawPixmap(toQRect(marker.pos), pixmap);
     }
 }
@@ -614,7 +675,8 @@ void DocumentContainerPrivate::load_image(const char *src, const char *baseurl, 
         return;
 
     QPixmap pixmap;
-    pixmap.loadFromData(m_dataCallback(url));
+    if (m_dataCallback)
+        pixmap.loadFromData(m_dataCallback(url));
     m_pixmaps.insert(url, pixmap);
 }
 
@@ -648,9 +710,9 @@ void DocumentContainerPrivate::drawSelection(QPainter *painter, const QRect &cli
 static bool isInBody(const litehtml::element::ptr &e)
 {
     litehtml::element::ptr current = e;
-    while (current && current->tag() != litehtml::string_id::_body_)
+    while (current && QString::fromUtf8(current->get_tagName()).toLower() != "body")
         current = current->parent();
-    return current.get() != nullptr;
+    return (bool)current;
 }
 
 void DocumentContainerPrivate::buildIndex()
@@ -705,97 +767,216 @@ void DocumentContainerPrivate::clearSelection()
         m_clipboardCallback(false);
 }
 
-void DocumentContainerPrivate::draw_background(litehtml::uint_ptr hdc,
-                                               const std::vector<litehtml::background_paint> &bgs)
+void DocumentContainerPrivate::applyClips(QPainter *painter) const
 {
-    auto painter = toQPainter(hdc);
-    const QRegion initialClipRegion = painter->clipRegion();
-    const Qt::ClipOperation initialClipOperation
-        = initialClipRegion.isEmpty() ? Qt::ReplaceClip : Qt::IntersectClip;
-    painter->save();
-    for (const litehtml::background_paint &bg : bgs) {
-        if (bg.is_root) {
-            // TODO ?
-            break;
+    for (const ClipBox &clip : m_clips)
+        painter->setClipPath(roundedRectPath(clip.box, clip.radius), Qt::IntersectClip);
+}
+
+void DocumentContainerPrivate::clipBackgroundLayer(QPainter *painter,
+                                                   const litehtml::background_layer &layer) const
+{
+    painter->setClipPath(roundedRectPath(layer.border_box, layer.border_radius), Qt::IntersectClip);
+    painter->setClipRect(toQRect(layer.clip_box), Qt::IntersectClip);
+}
+
+// Computes the tile origins for a background layer, mirroring litehtml's repeat logic,
+// and invokes \a draw for each tile origin. The tile size is the origin_box size.
+static void forEachBackgroundTile(const litehtml::background_layer &layer,
+                                  const std::function<void(qreal x, qreal y)> &draw)
+{
+    const qreal tileW = layer.origin_box.width;
+    const qreal tileH = layer.origin_box.height;
+    if (tileW <= 0 || tileH <= 0)
+        return;
+
+    qreal startX = layer.origin_box.x;
+    int numX = 1;
+    qreal startY = layer.origin_box.y;
+    int numY = 1;
+
+    const bool repeatX = layer.repeat == litehtml::background_repeat_repeat_x
+                         || layer.repeat == litehtml::background_repeat_repeat;
+    const bool repeatY = layer.repeat == litehtml::background_repeat_repeat_y
+                         || layer.repeat == litehtml::background_repeat_repeat;
+
+    if (repeatX) {
+        if (layer.origin_box.left() > layer.clip_box.left()) {
+            int numLeft = int((layer.origin_box.left() - layer.clip_box.left()) / tileW);
+            if (layer.origin_box.left() - numLeft * tileW > layer.clip_box.left())
+                ++numLeft;
+            startX = layer.origin_box.left() - numLeft * tileW;
+            numX += numLeft;
         }
-        if (!initialClipRegion.isEmpty())
-            painter->setClipRegion(initialClipRegion);
-        painter->setClipRect(toQRect(bg.clip_box), initialClipOperation);
-        const QRegion horizontalMiddle(QRect(bg.border_box.x,
-                                             bg.border_box.y + bg.border_radius.top_left_y,
-                                             bg.border_box.width,
-                                             bg.border_box.height - bg.border_radius.top_left_y
-                                                 - bg.border_radius.bottom_left_y));
-        const QRegion horizontalTop(
-            QRect(bg.border_box.x + bg.border_radius.top_left_x,
-                  bg.border_box.y,
-                  bg.border_box.width - bg.border_radius.top_left_x - bg.border_radius.top_right_x,
-                  bg.border_radius.top_left_y));
-        const QRegion horizontalBottom(QRect(bg.border_box.x + bg.border_radius.bottom_left_x,
-                                             bg.border_box.bottom() - bg.border_radius.bottom_left_y,
-                                             bg.border_box.width - bg.border_radius.bottom_left_x
-                                                 - bg.border_radius.bottom_right_x,
-                                             bg.border_radius.bottom_left_y));
-        const QRegion topLeft(QRect(bg.border_box.left(),
-                                    bg.border_box.top(),
-                                    2 * bg.border_radius.top_left_x,
-                                    2 * bg.border_radius.top_left_y),
-                              QRegion::Ellipse);
-        const QRegion topRight(QRect(bg.border_box.right() - 2 * bg.border_radius.top_right_x,
-                                     bg.border_box.top(),
-                                     2 * bg.border_radius.top_right_x,
-                                     2 * bg.border_radius.top_right_y),
-                               QRegion::Ellipse);
-        const QRegion bottomLeft(QRect(bg.border_box.left(),
-                                       bg.border_box.bottom() - 2 * bg.border_radius.bottom_left_y,
-                                       2 * bg.border_radius.bottom_left_x,
-                                       2 * bg.border_radius.bottom_left_y),
-                                 QRegion::Ellipse);
-        const QRegion bottomRight(QRect(bg.border_box.right() - 2 * bg.border_radius.bottom_right_x,
-                                        bg.border_box.bottom() - 2 * bg.border_radius.bottom_right_y,
-                                        2 * bg.border_radius.bottom_right_x,
-                                        2 * bg.border_radius.bottom_right_y),
-                                  QRegion::Ellipse);
-        const QRegion clipRegion = horizontalMiddle.united(horizontalTop)
-                                       .united(horizontalBottom)
-                                       .united(topLeft)
-                                       .united(topRight)
-                                       .united(bottomLeft)
-                                       .united(bottomRight);
-        painter->setClipRegion(clipRegion, Qt::IntersectClip);
-        painter->setPen(Qt::NoPen);
-        painter->setBrush(toQColor(bg.color));
-        painter->drawRect(bg.border_box.x,
-                          bg.border_box.y,
-                          bg.border_box.width,
-                          bg.border_box.height);
-        drawSelection(painter, toQRect(bg.border_box));
-        if (!bg.image.empty()) {
-            const QPixmap pixmap = getPixmap(QString::fromStdString(bg.image),
-                                             QString::fromStdString(bg.baseurl));
-            if (bg.repeat == litehtml::background_repeat_no_repeat) {
-                painter->drawPixmap(QRect(bg.position_x,
-                                          bg.position_y,
-                                          bg.image_size.width,
-                                          bg.image_size.height),
-                                    pixmap);
-            } else if (bg.repeat == litehtml::background_repeat_repeat_x) {
-                if (bg.image_size.width > 0) {
-                    int x = bg.border_box.left();
-                    while (x <= bg.border_box.right()) {
-                        painter->drawPixmap(QRect(x,
-                                                  bg.border_box.top(),
-                                                  bg.image_size.width,
-                                                  bg.image_size.height),
-                                            pixmap);
-                        x += bg.image_size.width;
-                    }
-                }
-            } else {
-                qWarning(log) << "unsupported background repeat" << bg.repeat;
-            }
+        if (layer.origin_box.right() < layer.clip_box.right()) {
+            int numRight = int((layer.clip_box.right() - layer.origin_box.right()) / tileW);
+            if (layer.origin_box.left() + numRight * tileW < layer.clip_box.right())
+                ++numRight;
+            numX += numRight;
         }
     }
+    if (repeatY) {
+        if (layer.origin_box.top() > layer.clip_box.top()) {
+            int numTop = int((layer.origin_box.top() - layer.clip_box.top()) / tileH);
+            if (layer.origin_box.top() - numTop * tileH > layer.clip_box.top())
+                ++numTop;
+            startY = layer.origin_box.top() - numTop * tileH;
+            numY += numTop;
+        }
+        if (layer.origin_box.bottom() < layer.clip_box.bottom()) {
+            int numBottom = int((layer.clip_box.bottom() - layer.origin_box.bottom()) / tileH);
+            if (layer.origin_box.bottom() + numBottom * tileH < layer.clip_box.bottom())
+                ++numBottom;
+            numY += numBottom;
+        }
+    }
+
+    for (int ix = 0; ix < numX; ++ix) {
+        for (int iy = 0; iy < numY; ++iy)
+            draw(startX + ix * tileW, startY + iy * tileH);
+    }
+}
+
+static QGradientStops toGradientStops(
+    const std::vector<litehtml::background_layer::color_point> &points)
+{
+    QGradientStops stops;
+    stops.reserve(int(points.size()));
+    for (const litehtml::background_layer::color_point &p : points)
+        stops.append({qBound(0.0, double(p.offset), 1.0), toQColor(p.color)});
+    return stops;
+}
+
+void DocumentContainerPrivate::draw_solid_fill(litehtml::uint_ptr hdc,
+                                               const litehtml::background_layer &layer,
+                                               const litehtml::web_color &color)
+{
+    if (color == litehtml::web_color::transparent)
+        return;
+    auto painter = toQPainter(hdc);
+    painter->save();
+    applyClips(painter);
+    clipBackgroundLayer(painter, layer);
+    painter->setPen(Qt::NoPen);
+    painter->setBrush(toQColor(color));
+    painter->drawRect(toQRect(layer.clip_box));
+    drawSelection(painter, toQRect(layer.border_box));
+    painter->restore();
+}
+
+void DocumentContainerPrivate::draw_image(litehtml::uint_ptr hdc,
+                                          const litehtml::background_layer &layer,
+                                          const std::string &url,
+                                          const std::string &base_url)
+{
+    if (url.empty() || (layer.clip_box.width == 0 && layer.clip_box.height == 0))
+        return;
+    auto painter = toQPainter(hdc);
+    const QPixmap pixmap = getPixmap(QString::fromStdString(url), QString::fromStdString(base_url));
+    if (pixmap.isNull())
+        return;
+    painter->save();
+    applyClips(painter);
+    clipBackgroundLayer(painter, layer);
+    const int w = qRound(layer.origin_box.width);
+    const int h = qRound(layer.origin_box.height);
+    forEachBackgroundTile(layer, [&](qreal x, qreal y) {
+        painter->drawPixmap(QRect(qRound(x), qRound(y), w, h), pixmap);
+    });
+    painter->restore();
+}
+
+void DocumentContainerPrivate::draw_linear_gradient(
+    litehtml::uint_ptr hdc,
+    const litehtml::background_layer &layer,
+    const litehtml::background_layer::linear_gradient &gradient)
+{
+    auto painter = toQPainter(hdc);
+    painter->save();
+    applyClips(painter);
+    clipBackgroundLayer(painter, layer);
+    const QGradientStops stops = toGradientStops(gradient.color_points);
+    forEachBackgroundTile(layer, [&](qreal x, qreal y) {
+        const qreal ox = x - layer.origin_box.x;
+        const qreal oy = y - layer.origin_box.y;
+        QLinearGradient g(gradient.start.x + ox,
+                          gradient.start.y + oy,
+                          gradient.end.x + ox,
+                          gradient.end.y + oy);
+        g.setStops(stops);
+        painter->fillRect(QRectF(x, y, layer.origin_box.width, layer.origin_box.height), g);
+    });
+    painter->restore();
+}
+
+void DocumentContainerPrivate::draw_radial_gradient(
+    litehtml::uint_ptr hdc,
+    const litehtml::background_layer &layer,
+    const litehtml::background_layer::radial_gradient &gradient)
+{
+    auto painter = toQPainter(hdc);
+    painter->save();
+    applyClips(painter);
+    clipBackgroundLayer(painter, layer);
+    const QGradientStops stops = toGradientStops(gradient.color_points);
+    const qreal rx = gradient.radius.x;
+    const qreal ry = gradient.radius.y;
+    forEachBackgroundTile(layer, [&](qreal x, qreal y) {
+        const qreal cx = gradient.position.x + (x - layer.origin_box.x);
+        const qreal cy = gradient.position.y + (y - layer.origin_box.y);
+        QRadialGradient g(cx, cy, rx > 0 ? rx : 1.0);
+        g.setStops(stops);
+        const QRectF tile(x, y, layer.origin_box.width, layer.origin_box.height);
+        if (rx > 0 && ry > 0 && rx != ry) {
+            const qreal s = ry / rx;
+            // The painter y-scale by s (about the center) turns the radius-rx circle into
+            // the intended rx*s == ry ellipse. Fill an inverse-scaled rectangle so that,
+            // after the transform, the painted device region still covers the whole tile
+            // (otherwise the scaled tile leaves unpainted bands).
+            const QRectF inv(tile.left(),
+                             cy + (tile.top() - cy) / s,
+                             tile.width(),
+                             tile.height() / s);
+            painter->save();
+            painter->translate(cx, cy);
+            painter->scale(1.0, s);
+            painter->translate(-cx, -cy);
+            painter->fillRect(inv, g);
+            painter->restore();
+        } else {
+            painter->fillRect(tile, g);
+        }
+    });
+    painter->restore();
+}
+
+void DocumentContainerPrivate::draw_conic_gradient(
+    litehtml::uint_ptr hdc,
+    const litehtml::background_layer &layer,
+    const litehtml::background_layer::conic_gradient &gradient)
+{
+    auto painter = toQPainter(hdc);
+    painter->save();
+    applyClips(painter);
+    clipBackgroundLayer(painter, layer);
+    // CSS conic starts at the top (12 o'clock) and goes clockwise. Qt's QConicalGradient
+    // measures angles counter-clockwise from the positive x-axis, so reflect both the
+    // start angle and the stop offsets.
+    QGradientStops stops;
+    stops.reserve(int(gradient.color_points.size()));
+    for (const litehtml::background_layer::color_point &p : gradient.color_points)
+        stops.append({qBound(0.0, 1.0 - double(p.offset), 1.0), toQColor(p.color)});
+    std::sort(stops.begin(), stops.end(), [](const QGradientStop &a, const QGradientStop &b) {
+        return a.first < b.first;
+    });
+    const qreal startAngle = 90.0 - gradient.angle;
+    forEachBackgroundTile(layer, [&](qreal x, qreal y) {
+        const qreal cx = gradient.position.x + (x - layer.origin_box.x);
+        const qreal cy = gradient.position.y + (y - layer.origin_box.y);
+        QConicalGradient g(cx, cy, startAngle);
+        g.setStops(stops);
+        painter->fillRect(QRectF(x, y, layer.origin_box.width, layer.origin_box.height), g);
+    });
     painter->restore();
 }
 
@@ -807,6 +988,8 @@ void DocumentContainerPrivate::draw_borders(litehtml::uint_ptr hdc,
     Q_UNUSED(root)
     // TODO: special border styles
     auto painter = toQPainter(hdc);
+    painter->save();
+    applyClips(painter);
     if (borders.top.style != litehtml::border_style_none
         && borders.top.style != litehtml::border_style_hidden) {
         painter->setPen(borderPen(borders.top));
@@ -863,6 +1046,7 @@ void DocumentContainerPrivate::draw_borders(litehtml::uint_ptr hdc,
                           draw_pos.right(),
                           draw_pos.bottom() - borders.radius.bottom_right_y);
     }
+    painter->restore();
 }
 
 void DocumentContainerPrivate::set_caption(const char *caption)
@@ -887,21 +1071,51 @@ void DocumentContainerPrivate::link(const std::shared_ptr<litehtml::document> &d
 void DocumentContainerPrivate::on_anchor_click(const char *url, const litehtml::element::ptr &el)
 {
     Q_UNUSED(el)
-    if (!m_blockLinks)
+    if (!m_blockLinks && m_linkCallback)
         m_linkCallback(resolveUrl(QString::fromUtf8(url), m_baseUrl));
+}
+
+void DocumentContainerPrivate::on_mouse_event(const litehtml::element::ptr &el,
+                                              litehtml::mouse_event event)
+{
+    Q_UNUSED(el)
+    Q_UNUSED(event)
 }
 
 void DocumentContainerPrivate::set_cursor(const char *cursor)
 {
-    m_cursorCallback(toQCursor(QString::fromUtf8(cursor)));
+    if (m_cursorCallback)
+        m_cursorCallback(toQCursor(QString::fromUtf8(cursor)));
 }
 
 void DocumentContainerPrivate::transform_text(std::string &text, litehtml::text_transform tt)
 {
-    // TODO
-    qDebug(log) << "transform_text";
-    Q_UNUSED(text)
-    Q_UNUSED(tt)
+    if (tt == litehtml::text_transform_none)
+        return;
+    QString str = QString::fromUtf8(text.c_str());
+    switch (tt) {
+    case litehtml::text_transform_uppercase:
+        str = str.toUpper();
+        break;
+    case litehtml::text_transform_lowercase:
+        str = str.toLower();
+        break;
+    case litehtml::text_transform_capitalize: {
+        bool atWordStart = true;
+        for (int i = 0; i < str.size(); ++i) {
+            if (str.at(i).isSpace()) {
+                atWordStart = true;
+            } else if (atWordStart) {
+                str[i] = str.at(i).toUpper();
+                atWordStart = false;
+            }
+        }
+        break;
+    }
+    case litehtml::text_transform_none:
+        break;
+    }
+    text = str.toUtf8().constData();
 }
 
 void DocumentContainerPrivate::import_css(std::string &text,
@@ -912,27 +1126,28 @@ void DocumentContainerPrivate::import_css(std::string &text,
     const QString urlString = actualUrl.toString(QUrl::None);
     const int lastSlash = urlString.lastIndexOf('/');
     baseurl = urlString.left(lastSlash).toStdString();
-    text = QString::fromUtf8(m_dataCallback(actualUrl)).toStdString();
+    if (m_dataCallback)
+        text = QString::fromUtf8(m_dataCallback(actualUrl)).toStdString();
 }
 
 void DocumentContainerPrivate::set_clip(const litehtml::position &pos,
                                         const litehtml::border_radiuses &bdr_radius)
 {
-    // TODO
-    qDebug(log) << "set_clip";
-    Q_UNUSED(pos)
-    Q_UNUSED(bdr_radius)
+    m_clips.push_back({pos, bdr_radius});
 }
 
 void DocumentContainerPrivate::del_clip()
 {
-    // TODO
-    qDebug(log) << "del_clip";
+    if (!m_clips.empty())
+        m_clips.pop_back();
 }
 
-void DocumentContainerPrivate::get_client_rect(litehtml::position &client) const
+void DocumentContainerPrivate::get_viewport(litehtml::position &viewport) const
 {
-    client = {m_clientRect.x(), m_clientRect.y(), m_clientRect.width(), m_clientRect.height()};
+    viewport = {litehtml::pixel_t(m_clientRect.x()),
+                litehtml::pixel_t(m_clientRect.y()),
+                litehtml::pixel_t(m_clientRect.width()),
+                litehtml::pixel_t(m_clientRect.height())};
 }
 
 std::shared_ptr<litehtml::element> DocumentContainerPrivate::create_element(
@@ -950,7 +1165,27 @@ std::shared_ptr<litehtml::element> DocumentContainerPrivate::create_element(
 void DocumentContainerPrivate::get_media_features(litehtml::media_features &media) const
 {
     media.type = mediaType;
-    qDebug(log) << "get_media_features";
+#if QLITEHTML_LITEHTML_459_FIXED
+    // Report the real viewport/screen so that responsive `@media` rules evaluate
+    // correctly. Relies on the local litehtml flex fix (litehtml#459); without that
+    // patch the Bootstrap grid (`.col-* { flex: 0 0 X%; max-width: X% }`) collapses.
+    media.width = m_clientRect.width();
+    media.height = m_clientRect.height();
+    media.device_width = m_clientRect.width();
+    media.device_height = m_clientRect.height();
+    if (const QScreen *screen = QGuiApplication::primaryScreen()) {
+        media.device_width = screen->geometry().width();
+        media.device_height = screen->geometry().height();
+    }
+    media.color_index = 0;
+#else
+    // litehtml#459 not fixed: leave width/height at 0 so the desktop @media grid
+    // (which collapses under the flex max-width bug) stays off and the page renders
+    // as a readable full-width mobile-first stack.
+#endif
+    media.color = 8;
+    media.monochrome = 0;
+    media.resolution = m_paintDevice ? m_paintDevice->logicalDpiX() : 96;
 }
 
 void DocumentContainerPrivate::get_language(std::string &language, std::string &culture) const
@@ -975,9 +1210,19 @@ void DocumentContainer::setDocument(const QByteArray &data, DocumentContainerCon
 {
     d->m_pixmaps.clear();
     d->clearSelection();
-    d->m_document = litehtml::document::createFromString(data.constData(),
-                                                         d.get(),
-                                                         context->d->masterCss.toUtf8().constData());
+    // `data` is always UTF-8 here (QString::toUtf8, or already decoded by
+    // QLiteHtmlWidget::setHtml(QByteArray)). Tell litehtml so explicitly:
+    //  - pass the byte length so embedded NULs are not truncated (const char*
+    //    would cut the document at the first NUL);
+    //  - mark the encoding utf-8 with certain confidence so litehtml does not
+    //    re-sniff a (possibly stale) <meta charset> and decode the UTF-8 bytes
+    //    a second time.
+    d->m_document = litehtml::document::createFromString(
+        litehtml::estring(std::string(data.constData(), static_cast<size_t>(data.size())),
+                          litehtml::encoding::utf_8,
+                          litehtml::confidence::certain),
+        d.get(),
+        context->d->masterCss.toUtf8().constData());
     d->buildIndex();
 }
 
@@ -1001,44 +1246,52 @@ void DocumentContainer::render(int width, int height)
     d->m_clientRect = {0, 0, width, height};
     if (!d->m_document)
         return;
+#if QLITEHTML_LITEHTML_459_FIXED
+    // Re-evaluate @media queries against the new viewport before layout. The first
+    // media-feature sample happens at parse time with a still-zero viewport, and the
+    // size also changes on every resize, so without this min-/max-width queries would
+    // stay frozen at 0x0.
+    d->m_document->media_changed();
+#else
+    // litehtml#459 not fixed: don't re-evaluate @media (old behaviour). Combined with
+    // the 0 viewport in get_media_features this keeps responsive grids off.
+#endif
     d->m_document->render(width);
     d->updateSelection();
 }
 
 void DocumentContainer::draw(QPainter *painter, const QRect &clip)
 {
+    // Defensively reset the clip stack so a clip leaked by an interrupted previous
+    // draw pass (set_clip without a matching del_clip) cannot affect this frame.
+    d->m_clips.clear();
     d->drawSelection(painter, clip);
     const QPoint pos = -d->m_scrollPosition;
-    const litehtml::position clipRect = {clip.x(), clip.y(), clip.width(), clip.height()};
+    const litehtml::position clipRect(clip.x(), clip.y(), clip.width(), clip.height());
     d->m_document->draw(reinterpret_cast<litehtml::uint_ptr>(painter), pos.x(), pos.y(), &clipRect);
 }
 
 int DocumentContainer::documentWidth() const
 {
-    return d->m_document->width();
+    // width() is now a float (pixel_t); round up so the last fractional column and the
+    // scrollbar range are not cut off.
+    return int(std::ceil(d->m_document->width()));
 }
 
 int DocumentContainer::documentHeight() const
 {
-    return d->m_document->height();
+    return int(std::ceil(d->m_document->height()));
 }
 
 int DocumentContainer::anchorY(const QString &anchorName) const
 {
-    // do manual recursive search instead of using litehtml's select_one css selector method,
-    // since we can have '.' in our IDs which has special meaning (class selector) for css selectors
-    // and litehtml doesn't support escaping them
-    litehtml::element::ptr element = element_with_id_or_name(d->m_document->root(),
-                                                             anchorName.toStdString());
+    litehtml::element::ptr element = d->m_document->root()->select_one(
+        QString("#%1").arg(anchorName).toStdString());
     if (!element) {
-        // Convert the anchor name to lowercase, as the current litehtml implementation
-        // converts all IDs to lowercase when parsing the HTML. This will change in future
-        // versions of litehtml, see https://github.com/litehtml/litehtml/pull/347)
-        const QString lowerAnchorName = anchorName.toLower();
-        element = element_with_id_or_name(d->m_document->root(), lowerAnchorName.toStdString());
-        if (!element)
-            return -1;
+        element = d->m_document->root()->select_one(QString("[name=%1]").arg(anchorName).toStdString());
     }
+    if (!element)
+        return -1;
     while (element) {
         if (element->get_placement().y > 0)
             return element->get_placement().y;
@@ -1053,27 +1306,22 @@ static litehtml::media_type fromQt(const DocumentContainer::MediaType mt)
     switch (mt)
     {
     case MT::None:
-        return litehtml::media_type_none;
+        return litehtml::media_type_unknown;
     case MT::All:
         return litehtml::media_type_all;
     case MT::Screen:
         return litehtml::media_type_screen;
     case MT::Print:
         return litehtml::media_type_print;
+    // The following media types are deprecated in CSS and must match nothing.
     case MT::Braille:
-        return litehtml::media_type_braille;
     case MT::Embossed:
-        return litehtml::media_type_embossed;
     case MT::Handheld:
-        return litehtml::media_type_handheld;
     case MT::Projection:
-        return litehtml::media_type_projection;
     case MT::Speech:
-        return litehtml::media_type_speech;
     case MT::TTY:
-        return litehtml::media_type_tty;
     case MT::TV:
-        return litehtml::media_type_tv;
+        return litehtml::media_type_first_deprecated;
     }
     Q_UNREACHABLE();
 }
@@ -1508,5 +1756,3 @@ void DocumentContainerContext::setMasterStyleSheet(const QString &css)
 {
     d->masterCss = css;
 }
-
-QT_END_NAMESPACE

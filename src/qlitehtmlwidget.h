@@ -12,8 +12,6 @@ QT_FORWARD_DECLARE_CLASS(QPrinter)
 
 #include <functional>
 
-QT_BEGIN_NAMESPACE
-
 class QLiteHtmlWidgetPrivate;
 
 class QLITEHTML_EXPORT QLiteHtmlWidget : public QAbstractScrollArea
@@ -27,6 +25,12 @@ public:
     void setUrl(const QUrl &url);
     Q_INVOKABLE QUrl url() const;
     void setHtml(const QString &content);
+    // Set the document from raw, not-yet-decoded bytes. litehtml detects the
+    // encoding (BOM, <meta charset>, then UTF-8) and decodes accordingly, so the
+    // caller does not need to know the charset. Use this for files whose encoding
+    // is unknown; setHtml(const QString&) keeps assuming the text is already
+    // correctly decoded.
+    void setHtml(const QByteArray &content);
     Q_INVOKABLE QString html() const;
     Q_INVOKABLE QString title() const;
 
@@ -83,5 +87,3 @@ private:
 
     QLiteHtmlWidgetPrivate *d;
 };
-
-QT_END_NAMESPACE

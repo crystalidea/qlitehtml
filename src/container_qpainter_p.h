@@ -17,8 +17,6 @@
 #include <litehtml/types.h>
 #include <unordered_map>
 
-QT_BEGIN_NAMESPACE
-
 class Selection
 {
 public:
@@ -46,6 +44,12 @@ public:
     bool isSelecting = false;
 };
 
+struct ClipBox
+{
+    litehtml::position box;
+    litehtml::border_radiuses radius;
+};
+
 struct Index
 {
     QString text;
@@ -61,27 +65,38 @@ struct Index
 class DocumentContainerPrivate final : public litehtml::document_container
 {
 public: // document_container API
-    litehtml::uint_ptr create_font(const char *faceName,
-                                   int size,
-                                   int weight,
-                                   litehtml::font_style italic,
-                                   unsigned int decoration,
+    litehtml::uint_ptr create_font(const litehtml::font_description &descr,
+                                   const litehtml::document *doc,
                                    litehtml::font_metrics *fm) override;
     void delete_font(litehtml::uint_ptr hFont) override;
-    int text_width(const char *text, litehtml::uint_ptr hFont) override;
+    litehtml::pixel_t text_width(const char *text, litehtml::uint_ptr hFont) override;
     void draw_text(litehtml::uint_ptr hdc,
                    const char *text,
                    litehtml::uint_ptr hFont,
                    litehtml::web_color color,
                    const litehtml::position &pos) override;
-    int pt_to_px(int pt) const override;
-    int get_default_font_size() const override;
+    litehtml::pixel_t pt_to_px(float pt) const override;
+    litehtml::pixel_t get_default_font_size() const override;
     const char *get_default_font_name() const override;
     void draw_list_marker(litehtml::uint_ptr hdc, const litehtml::list_marker &marker) override;
     void load_image(const char *src, const char *baseurl, bool redraw_on_ready) override;
     void get_image_size(const char *src, const char *baseurl, litehtml::size &sz) override;
-    void draw_background(litehtml::uint_ptr hdc,
-                         const std::vector<litehtml::background_paint> &bgs) override;
+    void draw_image(litehtml::uint_ptr hdc,
+                    const litehtml::background_layer &layer,
+                    const std::string &url,
+                    const std::string &base_url) override;
+    void draw_solid_fill(litehtml::uint_ptr hdc,
+                         const litehtml::background_layer &layer,
+                         const litehtml::web_color &color) override;
+    void draw_linear_gradient(litehtml::uint_ptr hdc,
+                              const litehtml::background_layer &layer,
+                              const litehtml::background_layer::linear_gradient &gradient) override;
+    void draw_radial_gradient(litehtml::uint_ptr hdc,
+                              const litehtml::background_layer &layer,
+                              const litehtml::background_layer::radial_gradient &gradient) override;
+    void draw_conic_gradient(litehtml::uint_ptr hdc,
+                             const litehtml::background_layer &layer,
+                             const litehtml::background_layer::conic_gradient &gradient) override;
     void draw_borders(litehtml::uint_ptr hdc,
                       const litehtml::borders &borders,
                       const litehtml::position &draw_pos,
@@ -91,19 +106,24 @@ public: // document_container API
     void link(const std::shared_ptr<litehtml::document> &doc,
               const litehtml::element::ptr &el) override;
     void on_anchor_click(const char *url, const litehtml::element::ptr &el) override;
+    void on_mouse_event(const litehtml::element::ptr &el, litehtml::mouse_event event) override;
     void set_cursor(const char *cursor) override;
     void transform_text(std::string &text, litehtml::text_transform tt) override;
     void import_css(std::string &text, const std::string &url, std::string &baseurl) override;
     void set_clip(const litehtml::position &pos,
                   const litehtml::border_radiuses &bdr_radius) override;
     void del_clip() override;
-    void get_client_rect(litehtml::position &client) const override;
+    void get_viewport(litehtml::position &viewport) const override;
     std::shared_ptr<litehtml::element> create_element(
         const char *tag_name,
         const litehtml::string_map &attributes,
         const std::shared_ptr<litehtml::document> &doc) override;
     void get_media_features(litehtml::media_features &media) const override;
     void get_language(std::string &language, std::string &culture) const override;
+
+    // helpers for background drawing / clipping
+    void applyClips(QPainter *painter) const;
+    void clipBackgroundLayer(QPainter *painter, const litehtml::background_layer &layer) const;
 
     QPixmap getPixmap(const QString &imageUrl, const QString &baseUrl);
     QString serifFont() const;
@@ -126,6 +146,7 @@ public: // document_container API
     QFont m_defaultFont = QFont(sansSerifFont(), 16);
     QByteArray m_defaultFontFamilyName = m_defaultFont.family().toUtf8();
     bool m_antialias = true;
+    std::vector<ClipBox> m_clips;
     QHash<QUrl, QPixmap> m_pixmaps;
     Selection m_selection;
     DocumentContainer::DataCallback m_dataCallback;
@@ -141,5 +162,3 @@ class DocumentContainerContextPrivate
 public:
     QString masterCss;
 };
-
-QT_END_NAMESPACE

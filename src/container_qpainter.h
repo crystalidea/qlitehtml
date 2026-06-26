@@ -18,8 +18,6 @@
 #include <functional>
 #include <memory>
 
-QT_BEGIN_NAMESPACE
-
 class DocumentContainerPrivate;
 class DocumentContainerContextPrivate;
 
@@ -127,5 +125,3 @@ public: // outside API
 private:
     std::unique_ptr<DocumentContainerPrivate> d;
 };
-
-QT_END_NAMESPACE

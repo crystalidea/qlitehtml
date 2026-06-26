@@ -5,6 +5,10 @@
 
 #include "container_qpainter.h"
 
+#include <litehtml/encodings.h>
+
+#include <string>
+
 #include <QDebug>
 #include <QPaintEvent>
 #include <QPainter>
@@ -14,8 +18,6 @@
 #if QLITEHTML_HAS_QPRINTER
 #include <QtPrintSupport/qprinter.h>
 #endif
-
-QT_BEGIN_NAMESPACE
 
 const int kScrollBarStep = 40;
 
@@ -465,6 +467,26 @@ void QLiteHtmlWidget::setHtml(const QString &content)
              Qt::QueuedConnection);
 }
 
+void QLiteHtmlWidget::setHtml(const QByteArray &content)
+{
+    // Detect the encoding (BOM, then <meta charset>, then a UTF-8 default) using
+    // litehtml's WHATWG implementation and decode the bytes to UTF-8 once. Storing
+    // and parsing the decoded text means the renderer, html() and printing all
+    // operate on correctly decoded content regardless of the file's charset.
+    const std::string raw(content.constData(), static_cast<size_t>(content.size()));
+
+    litehtml::estring str(raw);
+    litehtml::encoding_sniffing_algorithm(str);
+
+    std::string utf8;
+    if (str.encoding == litehtml::encoding::utf_8)
+        utf8 = raw;
+    else
+        litehtml::decode(raw, str.encoding, utf8);
+
+    setHtml(QString::fromUtf8(utf8.data(), static_cast<qsizetype>(utf8.size())));
+}
+
 QString QLiteHtmlWidget::html() const
 {
     return d->html;
@@ -789,5 +811,3 @@ QRect QLiteHtmlWidget::fromVirtual(const QRect &r) const
                   int(r.height() * d->zoomFactor + 0.5) + 1};
     return {tl, s};
 }
-
-QT_END_NAMESPACE
